@@ -171,6 +171,15 @@ pub trait Source {
     fn pid(&mut self, bus: &str) -> Option<u32>;
     fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
+    /// Whether this application reports positions inside its windows only
+    /// (see [`window_relative`]).
+    fn window_relative(&mut self, _app: &ObjRef) -> bool {
+        false
+    }
+    /// Component.GetExtents relative to the object's window.
+    fn window_extents(&mut self, _obj: &ObjRef) -> Option<[i32; 4]> {
+        None
+    }
     /// Text interface contents, at most `max` characters.
     fn text(&mut self, obj: &ObjRef, max: i32) -> Option<String>;
     /// Application name (the root accessible's Name), for `--private`.
@@ -233,6 +242,8 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub obj: ObjRef,
+    /// Index after the last listed element inside this one.
+    pub end: usize,
 }
 
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
@@ -245,6 +256,28 @@ pub fn to_frame(e: [i32; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
         (e[2] as f64 * sx).round() as i64,
         (e[3] as f64 * sy).round() as i64,
     ]
+}
+
+/// GTK 4 does not know where its windows are on the screen: asked for screen
+/// extents, every object answers x = 0, y = 0. Only the extents relative to
+/// the window mean anything. From public #2364 by 25sahilsingh.
+pub fn window_relative(toolkit: &str, version: &str) -> bool {
+    let major = version.split('.').next().and_then(|v| v.trim().parse::<u32>().ok());
+    toolkit.trim().eq_ignore_ascii_case("gtk") && major.is_some_and(|m| m >= 4)
+}
+
+/// The widest shadow a client-side decorated window is taken to draw.
+const MAX_SHADOW: f64 = 128.0;
+
+/// Where a window's own 0,0 is in a stream of that window (`region`, the
+/// whole stream): the stream includes the shadow, the same on both sides.
+/// The corner when what is left over is no shadow (no crop from the
+/// compositor, or a stream of another window).
+fn window_origin(window: [i32; 4], region: [f64; 4]) -> [i32; 2] {
+    let side = |i: usize| (region[i + 2] - f64::from(window[i + 2])) / 2.0;
+    let shadow = [side(0), side(1)];
+    let plausible = shadow.iter().all(|s| (0.0..=MAX_SHADOW).contains(s));
+    [0, 1].map(|i| region[i] as i32 + if plausible { shadow[i] as i32 } else { 0 } - window[i])
 }
 
 /// The bound target's application roots: only connections whose pid is the
@@ -275,6 +308,14 @@ struct Walk<'a> {
     listed: Vec<Listed>,
 }
 
+/// How the extents of the nodes being walked are read.
+#[derive(Debug, Clone, Copy)]
+enum Extents {
+    Screen,
+    /// Window-relative, with the window's origin; None above the window.
+    Window(Option<[i32; 2]>),
+}
+
 impl Walk<'_> {
     /// A child can live on another connection (an embedded plug, a
     /// misbehaving toolkit): it is walked only when that connection's pid
@@ -289,7 +330,7 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
+    fn node(&mut self, obj: &ObjRef, depth: usize, extents: Extents) -> Option<Accessible> {
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
             return None;
         }
@@ -301,8 +342,16 @@ impl Walk<'_> {
             return None;
         }
         let secure = info.secure();
-        let rect = info
-            .extents
+        let (placed, below) = match extents {
+            Extents::Window(origin) if depth > 0 && info.has("Component") => {
+                let e = self.src.window_extents(obj);
+                let origin = origin.or_else(|| e.map(|e| window_origin(e, self.region)));
+                let placed = e.zip(origin).map(|(e, o)| [e[0] + o[0], e[1] + o[1], e[2], e[3]]);
+                (placed, Extents::Window(origin))
+            }
+            other => (info.extents, other),
+        };
+        let rect = placed
             .map(|e| to_frame(e, self.region, self.frame))
             .unwrap_or([0, 0, 0, 0]);
         let role_name = if secure {
@@ -338,6 +387,7 @@ impl Walk<'_> {
                 label: None,
                 rect,
                 obj: obj.clone(),
+                end: self.listed.len() + 1,
             });
             return Some(a);
         }
@@ -347,27 +397,33 @@ impl Walk<'_> {
             label: some(&a.description),
             rect,
             obj: obj.clone(),
+            end: 0,
         });
+        let listed_at = self.listed.len() - 1;
         for child in self.src.children(obj).unwrap_or_default() {
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
-            if let Some(c) = self.node(&child, depth + 1) {
+            if let Some(c) = self.node(&child, depth + 1, below) {
                 a.children.push(c);
             }
         }
+        self.listed[listed_at].end = self.listed.len();
         Some(a)
     }
 }
 
 /// Walk the target's applications into nodes (rects in frame pixels), and
-/// the objects behind every listable node.
+/// the objects behind every listable node. With `window_stream` the frame
+/// shows one window and not the screen (Wayland), so applications that only
+/// know positions in their windows ([`window_relative`]) are read that way.
 pub fn read_tree(
     src: &mut dyn Source,
     target: TargetBinding,
     probe: &dyn ProcessProbe,
     region: [f64; 4],
     frame: [u32; 2],
+    window_stream: bool,
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
@@ -383,7 +439,12 @@ pub fn read_tree(
     };
     let mut roots = Vec::new();
     for app in &apps {
-        if let Some(a) = w.node(app, 0) {
+        let extents = if window_stream && w.src.window_relative(app) {
+            Extents::Window(None)
+        } else {
+            Extents::Screen
+        };
+        if let Some(a) = w.node(app, 0, extents) {
             roots.push(to_ax(&a, target));
         }
     }
@@ -401,11 +462,18 @@ pub fn find<'a>(
 ) -> Option<&'a Listed> {
     // The table has no bus or object path. Two controls can have the same
     // description and bounds, especially when the toolkit omits extents.
-    let mut matches = listed
+    let matches: Vec<(usize, &Listed)> = listed
         .iter()
-        .filter(|l| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect);
-    let first = matches.next()?;
-    matches.all(|l| l.obj == first.obj).then_some(first)
+        .enumerate()
+        .filter(|(_, l)| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect)
+        .collect();
+    // A control wrapped in others of its own description (GTK 4's menu
+    // button around its toggle button) is one control: the innermost acts.
+    let (last, inner) = *matches.last()?;
+    matches
+        .iter()
+        .all(|(i, l)| l.obj == inner.obj || (*i < last && last < l.end))
+        .then_some(inner)
 }
 
 #[cfg(test)]
@@ -591,6 +659,9 @@ pub mod tests {
         pub text_reads: Vec<ObjRef>,
         pub info_reads: Vec<ObjRef>,
         pub acted: Vec<(String, ObjRef)>,
+        /// Connections of GTK 4 applications, and extents in their windows.
+        pub relative: Vec<String>,
+        pub in_window: HashMap<ObjRef, [i32; 4]>,
     }
 
     pub fn obj(bus: &str, path: &str) -> ObjRef {
@@ -782,6 +853,12 @@ pub mod tests {
             self.info_reads.push(o.clone());
             self.nodes.get(o).map(|n| n.0.clone()).ok_or("gone".into())
         }
+        fn window_relative(&mut self, app: &ObjRef) -> bool {
+            self.relative.contains(&app.bus)
+        }
+        fn window_extents(&mut self, o: &ObjRef) -> Option<[i32; 4]> {
+            self.in_window.get(o).copied()
+        }
         fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
             self.nodes.get(o).map(|n| n.1.clone()).ok_or("gone".into())
         }
@@ -816,7 +893,15 @@ pub mod tests {
         let target = TargetBinding { pid: 10, start_time: 7 };
         let probe = Alive(HashMap::from([(10, 7), (20, 9)]));
         // Frame shows global [100,100,400,300] at 800x600 (scale 2).
-        let (roots, listed) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+        let (roots, listed) = read_tree(
+            &mut bus,
+            target,
+            &probe,
+            [100.0, 100.0, 400.0, 300.0],
+            [800, 600],
+            false,
+        )
+        .unwrap();
         assert!(
             bus.info_reads.iter().all(|o| o.bus != ":1.9"),
             "the other app's objects are never read, even embedded"
@@ -877,7 +962,15 @@ pub mod tests {
         // STATE_FOCUSED on the password field: typing lands there.
         let mut bus = FakeBus::fixture();
         bus.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.states[0] |= 1 << state::FOCUSED;
-        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+        let (roots, _) = read_tree(
+            &mut bus,
+            target,
+            &probe,
+            [100.0, 100.0, 400.0, 300.0],
+            [800, 600],
+            false,
+        )
+        .unwrap();
         assert!(types_into_secure(&roots, target, None));
         assert!(bus.text_reads.iter().all(|o| o.path != "/pw"), "still never read");
 
@@ -887,7 +980,7 @@ pub mod tests {
             pid: 10,
             start_time: 99,
         };
-        let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
+        let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10], false).unwrap();
         assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
     }
 
@@ -929,7 +1022,15 @@ pub mod tests {
             .push(obj(":1.5", "/dlg"));
         let target = TargetBinding { pid: 10, start_time: 7 };
         let probe = Alive(HashMap::from([(10, 7)]));
-        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (roots, _) = read_tree(
+            &mut bus,
+            target,
+            &probe,
+            [100.0, 100.0, 400.0, 300.0],
+            [400, 300],
+            false,
+        )
+        .unwrap();
         let (table, _) = element_table(&roots, target, [400, 300]);
         let dialog = |t: &str| {
             table
@@ -941,6 +1042,92 @@ pub mod tests {
         };
         assert_eq!(dialog("OK").as_deref(), Some("Delete report? This cannot be undone."));
         assert_eq!(dialog("Go"), None);
+    }
+
+    /// gnome-calculator as GTK 4.22 reports it on Wayland: every screen
+    /// position 0,0, real ones inside the window, and a menu button wrapped
+    /// around its toggle button.
+    pub fn gtk4_bus() -> FakeBus {
+        let mut b = FakeBus::default();
+        b.pids.insert(":1.5".into(), 10);
+        b.relative.push(":1.5".into());
+        let o = |p: &str| obj(":1.5", p);
+        let mut add = |p: &str, role: &str, name: &str, e: [i32; 4], kids: &[&str]| {
+            let kids = kids.iter().map(|k| o(k)).collect();
+            b.add(o(p), role, 0, name, [0, 0, e[2], e[3]], kids, None);
+            b.in_window.insert(o(p), e);
+        };
+        add(
+            "/org/a11y/atspi/accessible/root",
+            "application",
+            "calc",
+            [0; 4],
+            &["/w"],
+        );
+        add("/w", "frame", "Calculator", [0, 0, 360, 616], &["/7", "/8", "/menu"]);
+        add("/7", "button", "7", [24, 428, 64, 44], &[]);
+        add("/8", "button", "8", [92, 428, 64, 44], &[]);
+        add("/menu", "button", "x", [160, 572, 64, 44], &["/toggle"]);
+        add("/toggle", "toggle button", "x", [160, 572, 64, 44], &[]);
+        b
+    }
+
+    #[test]
+    fn a_window_stream_places_gtk_4_elements_inside_the_window() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let rect = |region: [f64; 4], frame, stream, title: &str| {
+            let (_, listed) = read_tree(&mut gtk4_bus(), target, &probe, region, frame, stream).unwrap();
+            listed
+                .into_iter()
+                .find(|l| l.title.as_deref() == Some(title))
+                .unwrap()
+                .rect
+        };
+        // 25 pixels of shadow on every side.
+        let shadow = [0.0, 0.0, 410.0, 666.0];
+        assert_eq!(rect(shadow, [410, 666], true, "7"), [49, 453, 64, 44]);
+        assert_eq!(rect(shadow, [410, 666], true, "8"), [117, 453, 64, 44]);
+        // A HiDPI stream has more pixels than points.
+        assert_eq!(rect(shadow, [820, 1332], true, "7"), [98, 906, 128, 88]);
+        // Maximized: no shadow.
+        assert_eq!(rect([0.0, 0.0, 360.0, 616.0], [360, 616], true, "7"), [24, 428, 64, 44]);
+        // No crop from the compositor: the window is in the corner.
+        assert_eq!(
+            rect([0.0, 0.0, 1920.0, 1080.0], [1920, 1080], true, "7"),
+            [24, 428, 64, 44]
+        );
+        // On X11 nothing changes.
+        assert_eq!(rect(shadow, [410, 666], false, "7"), [0, 0, 64, 44]);
+    }
+
+    #[test]
+    fn a_control_wrapped_in_its_twin_is_the_inner_one_and_side_by_side_twins_are_refused() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let x = Some("x".to_string());
+        let region = [0.0, 0.0, 360.0, 616.0];
+        let find_x = |bus: &mut FakeBus| {
+            let (_, listed) = read_tree(bus, target, &probe, region, [360, 616], true).unwrap();
+            find(&listed, "button", x.as_ref(), None, [160, 572, 64, 44]).map(|l| l.obj.path.clone())
+        };
+        assert_eq!(find_x(&mut gtk4_bus()).as_deref(), Some("/toggle"));
+        let mut twins = gtk4_bus();
+        twins.nodes.get_mut(&obj(":1.5", "/menu")).unwrap().1.clear();
+        twins
+            .nodes
+            .get_mut(&obj(":1.5", "/w"))
+            .unwrap()
+            .1
+            .push(obj(":1.5", "/toggle"));
+        assert_eq!(find_x(&mut twins), None);
+    }
+
+    #[test]
+    fn only_gtk_4_and_later_report_window_relative_positions() {
+        assert!(window_relative("GTK", "4.22.4") && window_relative("gtk", "5.0"));
+        assert!(!window_relative("gtk", "3.24.41"));
+        assert!(!window_relative("Qt", "6.4.2") && !window_relative("GTK", ""));
     }
 
     #[test]

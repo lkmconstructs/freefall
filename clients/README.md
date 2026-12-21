@@ -73,6 +73,14 @@ names this flag.
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
+GTK 4 apps report positions inside their own windows only. On Wayland the
+client crops a window stream to the part the compositor drew
+(`SPA_META_VideoCrop`) and places their elements in it, taking what is left
+around the window as its shadow. GTK reports some padded widgets shifted by
+their padding, so a listed box can be a few pixels off. Popovers are placed
+where GTK reports them, which is relative to the widget that opened them.
+Two controls that cannot be told apart are refused, not guessed.
+
 Every run prints at its start which stops are active, for example
 `stop: press the stop shortcut (Super+Escape); or run freefall-linux stop ...;
 or run kill -USR1 4242`, and, on its own line, why one that usually works is

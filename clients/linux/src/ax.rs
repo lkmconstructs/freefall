@@ -14,6 +14,8 @@ pub struct AtspiAx<S: Source> {
     /// Objects behind the last tree read (the session re-reads right before acting).
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
+    /// Frames show one window, not the screen (Wayland).
+    window_stream: bool,
 }
 
 impl<S: Source> AtspiAx<S> {
@@ -23,13 +25,27 @@ impl<S: Source> AtspiAx<S> {
             probe,
             listed: Vec::new(),
             last_target: None,
+            window_stream: false,
         }
+    }
+
+    /// For frames that show the target's window alone (see `atspi::read_tree`).
+    pub fn in_window_stream(mut self) -> Self {
+        self.window_stream = true;
+        self
     }
 }
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
+        let (roots, listed) = atspi::read_tree(
+            &mut self.src,
+            target,
+            self.probe.as_ref(),
+            region,
+            frame,
+            self.window_stream,
+        )?;
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)

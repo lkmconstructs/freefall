@@ -384,7 +384,7 @@ mod linux {
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(atspi, false),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -431,7 +431,7 @@ mod linux {
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(atspi, true),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -444,9 +444,12 @@ mod linux {
         }
     }
 
-    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
+    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>, window_stream: bool) -> Box<dyn Accessibility> {
         match atspi {
-            Some(src) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
+            Some(src) => {
+                let ax = ax::AtspiAx::new(src, Box::new(ProcProbe));
+                Box::new(if window_stream { ax.in_window_stream() } else { ax })
+            }
             None => Box::new(NoAccessibility),
         }
     }
