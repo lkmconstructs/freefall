@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
@@ -110,6 +111,7 @@ pub struct FakeAccessibility {
     /// Every tree read fails with this error while it is set (a timeout, a
     /// dead AT-SPI bus).
     pub fail: Rc<RefCell<Option<String>>>,
+    pub press_gap: Rc<RefCell<Duration>>,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -128,6 +130,9 @@ impl Accessibility for FakeAccessibility {
             AxAction::Focus => "ax-focus",
             AxAction::Insert(_) => "ax-insert",
         })
+    }
+    fn press_gap(&self) -> Duration {
+        *self.press_gap.borrow()
     }
 }
 
@@ -214,6 +219,7 @@ pub struct FakeHandles {
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
+    pub press_gap: Rc<RefCell<Duration>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -248,6 +254,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),
+        press_gap: ax.press_gap.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),

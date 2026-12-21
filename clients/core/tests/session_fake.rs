@@ -972,6 +972,59 @@ fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
 }
 
 #[test]
+fn a_second_press_of_the_same_element_is_held_until_it_counts() {
+    let gap = Duration::from_millis(150);
+    let press = |id: &str, n: u32| {
+        json!({"cmd_id": id, "line": format!("press #{n}"), "frame_seq": 1, "mode": "background",
+               "element": {"table": "t1", "n": n}})
+    };
+    let start = || {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        *h.press_gap.borrow_mut() = gap;
+        h.tree.borrow_mut().extend([
+            button("8", [600, 300, 80, 30], true),
+            button("0", [700, 300, 80, 30], true),
+        ]);
+        assert!(c.capture_once().unwrap());
+        for kind in ["media", "media.frame.meta", "ax.elements"] {
+            brain.expect(kind);
+        }
+        (c, brain, h)
+    };
+    let names = |h: &FakeHandles| -> Vec<String> { h.acted.borrow().iter().map(|(n, _)| n.clone()).collect() };
+
+    let (mut c, mut brain, h) = start();
+    let began = Instant::now();
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [press("c1", 1), press("c2", 2), press("c3", 2), press("c4", 1)]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(names(&h), ["8", "0"], "different elements are not held back");
+    while c.results.len() < 4 {
+        c.pump(Duration::from_secs(5)).unwrap(); // returns when the press is due, not after 5 s
+    }
+    assert_eq!(names(&h), ["8", "0", "0", "8"]);
+    assert!((gap..Duration::from_secs(4)).contains(&began.elapsed()));
+    assert!(c.results.iter().all(|r| r.ok));
+
+    // Stop while a press is held back: it never goes out.
+    let (mut c, mut brain, h) = start();
+    brain.say("computer.commands", json!({"cmds": [press("c1", 1), press("c2", 1)]}));
+    c.pump(T).unwrap();
+    let esc = |t| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    c.on_user_event(esc(1.0)).unwrap();
+    assert_eq!(c.on_user_event(esc(1.1)).unwrap(), Decision::KillAll);
+    std::thread::sleep(gap);
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(names(&h), ["8"]);
+}
+
+#[test]
 fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let batch = json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 60"), cmd("c3", "press a")]});
     let (mut c, mut brain, h) = drive_session();

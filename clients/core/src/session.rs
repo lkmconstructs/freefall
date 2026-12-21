@@ -193,8 +193,11 @@ pub struct Client<T: Transport> {
     background_actions: u8,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
-    /// When the `wait` at the front of the queue is over.
+    /// When the front of the queue may go on: its `wait` is over, or its
+    /// press no longer comes too soon after one on the same element.
     wake: Option<Instant>,
+    /// Where the last element press went (its rect), and when.
+    last_press: Option<([i64; 4], Instant)>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
@@ -260,6 +263,7 @@ impl<T: Transport> Client<T> {
             background_actions: 0,
             queue: VecDeque::new(),
             wake: None,
+            last_press: None,
             finished: Vec::new(),
             stopped: false,
             monitor: None,
@@ -651,11 +655,38 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            if let Some(ready) = self.press_ready(&c)
+                && !self.stopped
+            {
+                if Instant::now() < ready {
+                    self.wake = Some(ready);
+                    break;
+                }
+                self.wake = None;
+            }
             let result = self.execute(&c);
             self.finished.push(result);
             self.queue.pop_front();
         }
         self.send_results()
+    }
+
+    /// When a press of the element pressed last may go out
+    /// (`Accessibility::press_gap`); None for every other command. The place
+    /// identifies the element: a press may change its name.
+    fn press_ready(&self, c: &WireCommand) -> Option<Instant> {
+        let (rect, at) = self.last_press?;
+        let Ok(Line::PressElement { n }) = lines::parse(&c.line) else {
+            return None;
+        };
+        let r = c.element.as_ref()?;
+        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table)?;
+        let e = table.iter().find(|e| e.n == Some(n))?;
+        let same = [e.x, e.y, e.w, e.h]
+            .iter()
+            .zip(rect)
+            .all(|(now, then)| (now - then).abs() <= 1);
+        same.then(|| at + self.b.ax.press_gap())
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -995,6 +1026,9 @@ impl<T: Transport> Client<T> {
         let via = self.b.ax.act(target, &current, &action)?;
         self.secure_focus = secure;
         self.record_action();
+        if action == AxAction::Press {
+            self.last_press = Some(([current.x, current.y, current.w, current.h], Instant::now()));
+        }
         Ok(json!({ "via": via, "element": read_back }))
     }
 

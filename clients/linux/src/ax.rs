@@ -2,6 +2,8 @@
 //! act on its elements without the pointer (Action, Component.GrabFocus,
 //! EditableText). Generic over the D-Bus seam so it is tested on any OS.
 
+use std::time::Duration;
+
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
@@ -27,7 +29,16 @@ impl<S: Source> AtspiAx<S> {
     }
 }
 
+/// GTK 4 animates a button pressed by an action for 250 ms and drops every
+/// press until that is over, answering that it worked (typing 5318008 on
+/// gnome-calculator gave 531808). A little more, for a busy application.
+const PRESS_GAP: Duration = Duration::from_millis(300);
+
 impl<S: Source> Accessibility for AtspiAx<S> {
+    fn press_gap(&self) -> Duration {
+        PRESS_GAP
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
         self.listed = listed;
