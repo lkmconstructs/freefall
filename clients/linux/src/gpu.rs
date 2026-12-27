@@ -454,6 +454,7 @@ impl GpuReadback for Gpu {
             (GL_FRAMEBUFFER_COMPLETE, GL_NO_ERROR) => Ok(RawFrame {
                 width: plane.width,
                 height: plane.height,
+                buffer: [plane.width, plane.height],
                 stride: w * 4,
                 // glReadPixels(GL_RGBA, GL_UNSIGNED_BYTE): bytes R, G, B, A.
                 format: PixelFormat::RGBX,

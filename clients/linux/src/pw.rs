@@ -40,10 +40,10 @@ use pw::spa::pod::Pod;
 use pw::stream::StreamState;
 
 use crate::frames::{
-    DmaBufPlane, DmaBufRoute, FrameSlot, GpuReadback, RawFrame, Skip, dmabuf_route, gpu_frame, single_plane,
+    DmaBufPlane, DmaBufRoute, FrameSize, FrameSlot, GpuReadback, RawFrame, Skip, dmabuf_route, gpu_frame, single_plane,
 };
 use crate::pixels::{self, PixelFormat};
-use crate::portal::{Link, RemoteNode, Stream, link_target, stream_failed};
+use crate::portal::{Link, RemoteNode, Stream, crop_region, link_target, stream_failed};
 use crate::portal_dbus::FrameSource;
 
 // Some compositors offer one fixed frame rate instead of a range (COSMIC
@@ -76,7 +76,7 @@ pub struct PipeWireFrames {
 }
 
 impl FrameSource for PipeWireFrames {
-    fn latest_size(&self) -> Result<Option<[u32; 2]>, String> {
+    fn latest_size(&self) -> Result<Option<FrameSize>, String> {
         self.slot.latest_size()
     }
 
@@ -89,6 +89,92 @@ impl Drop for PipeWireFrames {
     fn drop(&mut self) {
         let _ = self.stop.send(());
     }
+}
+
+/// A buffer taken from the stream, given back when dropped. The raw one,
+/// because `pw::buffer::Buffer` does not expose the buffer's metadata.
+struct Dequeued<'s> {
+    stream: &'s pw::stream::Stream,
+    raw: std::ptr::NonNull<pw::sys::pw_buffer>,
+}
+
+impl<'s> Dequeued<'s> {
+    fn new(stream: &'s pw::stream::Stream) -> Option<Self> {
+        // SAFETY: a buffer of this stream (or null), queued back in Drop.
+        let raw = std::ptr::NonNull::new(unsafe { stream.dequeue_raw_buffer() })?;
+        Some(Dequeued { stream, raw })
+    }
+
+    fn buffer(&self) -> Option<&spa::sys::spa_buffer> {
+        // SAFETY: the stream keeps the buffer alive while it is dequeued.
+        unsafe { self.raw.as_ref().buffer.as_ref() }
+    }
+
+    fn datas_mut(&mut self) -> &mut [spa::buffer::Data] {
+        match self.buffer() {
+            Some(b) if b.n_datas > 0 && !b.datas.is_null() => {
+                // SAFETY: `n_datas` entries; `Data` is a transparent `spa_data`.
+                unsafe { std::slice::from_raw_parts_mut(b.datas as *mut spa::buffer::Data, b.n_datas as usize) }
+            }
+            _ => &mut [],
+        }
+    }
+
+    /// `[x, y, w, h]` of the producer's video crop, if it set a valid one.
+    fn video_crop(&self) -> Option<[i32; 4]> {
+        let b = self.buffer()?;
+        if b.n_metas == 0 || b.metas.is_null() {
+            return None;
+        }
+        // SAFETY: `n_metas` entries, each with `size` bytes of data.
+        let metas = unsafe { std::slice::from_raw_parts(b.metas, b.n_metas as usize) };
+        let m = metas.iter().find(|m| {
+            m.type_ == spa::sys::SPA_META_VideoCrop
+                && !m.data.is_null()
+                && m.size as usize >= std::mem::size_of::<spa::sys::spa_meta_region>()
+        })?;
+        // SAFETY: checked above: a VideoCrop meta holds one `spa_meta_region`.
+        let r = unsafe { &(*(m.data as *const spa::sys::spa_meta_region)).region };
+        (r.size.width > 0 && r.size.height > 0).then_some([
+            r.position.x,
+            r.position.y,
+            r.size.width as i32,
+            r.size.height as i32,
+        ])
+    }
+}
+
+impl Drop for Dequeued<'_> {
+    fn drop(&mut self) {
+        // SAFETY: dequeued from this stream in `new`, given back once.
+        unsafe { self.stream.queue_raw_buffer(self.raw.as_ptr()) };
+    }
+}
+
+/// Asks the producer for the video-crop metadata on each buffer.
+fn crop_meta_pod() -> Option<Vec<u8>> {
+    let prop = |key: u32, value: spa::pod::Value| spa::pod::Property {
+        key,
+        flags: spa::pod::PropertyFlags::empty(),
+        value,
+    };
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            prop(
+                spa::sys::SPA_PARAM_META_type,
+                spa::pod::Value::Id(spa::utils::Id(spa::sys::SPA_META_VideoCrop)),
+            ),
+            prop(
+                spa::sys::SPA_PARAM_META_size,
+                spa::pod::Value::Int(std::mem::size_of::<spa::sys::spa_meta_region>() as i32),
+            ),
+        ],
+    };
+    spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
+        .ok()
+        .map(|v| v.0.into_inner())
 }
 
 fn layout(f: VideoFormat) -> Option<PixelFormat> {
@@ -398,8 +484,12 @@ fn negotiate_buffers(stream: &pw::stream::Stream, dmabuf: bool) {
         &spa::pod::Value::Object(buf_obj),
     ) {
         let bytes = cursor.into_inner();
-        if let Some(pod) = Pod::from_bytes(&bytes) {
-            let _ = stream.update_params(&mut [pod]);
+        // With the format fixed, also ask for the crop: GNOME marks a window
+        // inside a monitor-sized buffer with it.
+        let meta = crop_meta_pod().unwrap_or_default();
+        let mut pods: Vec<&Pod> = [&bytes, &meta].into_iter().filter_map(|b| Pod::from_bytes(b)).collect();
+        if !pods.is_empty() {
+            let _ = stream.update_params(&mut pods);
         }
     }
 }
@@ -633,13 +723,14 @@ impl PipeWireFrames {
                     })
                     .process(move |stream, n| {
                         // Always dequeue first: leaving a buffer queued can stall the stream.
-                        let Some(mut buffer) = stream.dequeue_buffer() else {
+                        let Some(mut buffer) = Dequeued::new(stream) else {
                             return;
                         };
                         let Some(format) = n.format else {
                             proc_slot.skip(Skip::NoFormat);
                             return;
                         };
+                        let crop = buffer.video_crop();
                         let datas = buffer.datas_mut();
                         let Some(d) = datas.first_mut() else {
                             proc_slot.skip(Skip::ShortBuffer);
@@ -686,7 +777,7 @@ impl PipeWireFrames {
                             let mut state = proc_gpu.borrow_mut();
                             let reader = state.get().map(|g| g as &mut dyn GpuReadback);
                             match gpu_frame(&plane, reader) {
-                                Ok(frame) => proc_slot.put(frame),
+                                Ok(frame) => proc_slot.put(frame.cropped(crop_region(w, h, crop))),
                                 Err(why) => proc_slot.skip(why),
                             }
                             return;
@@ -700,13 +791,17 @@ impl PipeWireFrames {
                             return;
                         }
                         match read_buffer(d, offset, need, n.linear) {
-                            Ok(data) => proc_slot.put(RawFrame {
-                                width: w,
-                                height: h,
-                                stride,
-                                format,
-                                data,
-                            }),
+                            Ok(data) => proc_slot.put(
+                                RawFrame {
+                                    width: w,
+                                    height: h,
+                                    buffer: [w, h],
+                                    stride,
+                                    format,
+                                    data,
+                                }
+                                .cropped(crop_region(w, h, crop)),
+                            ),
                             Err(why) => proc_slot.skip(why),
                         }
                     })

@@ -24,9 +24,42 @@ use crate::pixels::{self, PixelFormat};
 pub struct RawFrame {
     pub width: u32,
     pub height: u32,
+    /// The buffer the frame was cut from (the producer's video crop); the
+    /// frame's own size when nothing was cut.
+    pub buffer: [u32; 2],
     pub stride: usize,
     pub format: PixelFormat,
     pub data: Vec<u8>,
+}
+
+impl RawFrame {
+    /// Keep only the `[x, y, w, h]` part (same stride), a region inside the
+    /// frame as [`crate::portal::crop_region`] gives it.
+    pub fn cropped(mut self, [x, y, w, h]: [u32; 4]) -> RawFrame {
+        if [x, y, w, h] != [0, 0, self.width, self.height] {
+            let start = y as usize * self.stride + x as usize * 4;
+            self.data.drain(..start.min(self.data.len()));
+            self.width = w;
+            self.height = h;
+        }
+        self
+    }
+}
+
+/// The size of a frame in pixels and of the buffer it was cut from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSize {
+    pub pixels: [u32; 2],
+    pub buffer: [u32; 2],
+}
+
+impl FrameSize {
+    pub fn of(f: &RawFrame) -> FrameSize {
+        FrameSize {
+            pixels: [f.width, f.height],
+            buffer: f.buffer,
+        }
+    }
 }
 
 /// Why a buffer from the compositor did not become a frame.
@@ -233,12 +266,12 @@ impl FrameSlot {
 
     /// Dimensions of the newest frame without cloning its pixel buffer, or the
     /// terminal stream error if the stream failed.
-    pub fn latest_size(&self) -> Result<Option<[u32; 2]>, String> {
+    pub fn latest_size(&self) -> Result<Option<FrameSize>, String> {
         let s = self.state.lock().map_err(|_| "frame slot poisoned".to_string())?;
         if let Some(err) = &s.error {
             return Err(err.clone());
         }
-        Ok(s.frame.as_ref().map(|f| [f.width, f.height]))
+        Ok(s.frame.as_ref().map(FrameSize::of))
     }
 
     /// A copy of the newest frame, or the terminal stream error if the stream failed.
@@ -288,10 +321,42 @@ mod tests {
         RawFrame {
             width: w,
             height: h,
+            buffer: [w, h],
             stride: w as usize * 4,
             format: PixelFormat::BGRX,
             data: [1, 2, 3, 0].repeat((w * h) as usize),
         }
+    }
+
+    #[test]
+    fn a_cropped_frame_keeps_its_rows_and_its_buffer_size() {
+        // 4x3 pixels, each pixel's first byte its index; one pixel of padding per row.
+        let f = RawFrame {
+            stride: 20,
+            data: (0..3u8)
+                .flat_map(|y| (0..5u8).flat_map(move |x| [y * 4 + x, 0, 0, 0]))
+                .collect(),
+            ..sample_frame(4, 3)
+        };
+        let c = f.clone().cropped([1, 1, 2, 2]);
+        assert_eq!((c.width, c.height, c.stride, c.buffer), (2, 2, 20, [4, 3]));
+        assert_eq!([c.data[0], c.data[4], c.data[20], c.data[24]], [5, 6, 9, 10]);
+        assert!(pixels::to_rgb(&c.data, c.width, c.height, c.stride, c.format).is_ok());
+        assert_eq!(f.clone().cropped([0, 0, 4, 3]), f);
+    }
+
+    /// A private slot judges the window alone, not the buffer around it: an
+    /// undrawn window beside stray pixels is still undrawn.
+    #[test]
+    fn an_undrawn_window_in_a_larger_buffer_is_dropped() {
+        let mut f = black_frame(8, 4);
+        f.data[0] = 200;
+        let slot = FrameSlot::private();
+        slot.put(f.clone().cropped([4, 1, 3, 2]));
+        assert!(slot.latest().unwrap().is_none());
+        f.data[(2 * 8 + 5) * 4] = 200;
+        slot.put(f.cropped([4, 1, 3, 2]));
+        assert!(slot.latest().unwrap().is_some());
     }
 
     fn black_frame(w: u32, h: u32) -> RawFrame {
@@ -335,6 +400,7 @@ mod tests {
             Ok(RawFrame {
                 width: plane.width,
                 height: plane.height,
+                buffer: [plane.width, plane.height],
                 stride: w * 4,
                 format: PixelFormat::RGBX,
                 data: rows,
@@ -433,6 +499,7 @@ mod tests {
                 Ok(RawFrame {
                     width: 4,
                     height: 4,
+                    buffer: [4, 4],
                     stride: 16,
                     format: PixelFormat::RGBX,
                     data: vec![1; 64],
@@ -486,7 +553,7 @@ mod tests {
         let got = slot.wait_frame(Duration::from_secs(5)).unwrap();
         assert_eq!(got, sample_frame(2, 1));
         assert_eq!(slot.latest().unwrap(), Some(sample_frame(2, 1)));
-        assert_eq!(slot.latest_size().unwrap(), Some([2, 1]));
+        assert_eq!(slot.latest_size().unwrap().unwrap().pixels, [2, 1]);
         t.join().unwrap();
     }
 

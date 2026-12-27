@@ -414,26 +414,31 @@ impl Drop for PortalSession {
 
 // ------------------------------------------------------------------ frames
 
-pub use crate::frames::RawFrame;
+pub use crate::frames::{FrameSize, RawFrame};
 
 /// Frames of the portal stream. There is no way to read the newest frame
 /// without waiting: in Private mode the source holds only drawn frames, and
 /// [`FrameSource::wait_frame`] is the one way pixels come out.
 pub trait FrameSource {
-    fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;
+    fn latest_size(&self) -> Result<Option<FrameSize>, String>;
     fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String>;
 }
 
 /// Capture over a portal stream.
 pub struct PortalCapture {
-    session: Rc<PortalSession>,
+    /// Keeps the portal session (and with it the stream) open.
+    _session: Option<Rc<PortalSession>>,
+    stream: Stream,
     frames: Box<dyn FrameSource>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
     /// Last known valid frame dimensions, so `display_bounds` remains defined
     /// during a resize or after stream termination and `grab` surfaces the real
     /// stream error instead of `"unknown display"`.
-    last_size: [u32; 2],
+    last_size: FrameSize,
+    /// Pixels per logical point, fixed by the first frame
+    /// ([`portal::stream_scale`]).
+    scale: f64,
     /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
     /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
     pending: Option<Result<RawFrame, String>>,
@@ -447,25 +452,49 @@ impl PortalCapture {
         frames: Box<dyn FrameSource>,
         target: Option<TargetBinding>,
     ) -> Result<Self, String> {
-        let first = frames.wait_frame(portal::FIRST_FRAME_TIMEOUT)?;
+        let stream = session.stream.clone();
+        Self::with_stream(Some(session), stream, frames, target)
+    }
+
+    fn with_stream(
+        session: Option<Rc<PortalSession>>,
+        stream: Stream,
+        frames: Box<dyn FrameSource>,
+        target: Option<TargetBinding>,
+    ) -> Result<Self, String> {
+        let first = FrameSize::of(&frames.wait_frame(portal::FIRST_FRAME_TIMEOUT)?);
         Ok(PortalCapture {
-            session,
+            _session: session,
+            scale: portal::stream_scale(stream.size, first.buffer),
+            stream,
             frames,
             target,
-            last_size: [first.width, first.height],
+            last_size: first,
             pending: None,
         })
     }
 
-    fn frame_size(&self) -> [u32; 2] {
+    fn frame_size(&self) -> FrameSize {
         if let Some(Ok(ref f)) = self.pending {
-            return [f.width, f.height];
+            return FrameSize::of(f);
         }
         self.frames.latest_size().ok().flatten().unwrap_or(self.last_size)
     }
 
-    fn bounds_for(&self, size: [u32; 2]) -> Option<[f64; 4]> {
-        let b = self.session.stream.bounds(Some(size))?;
+    /// The stream as a frame of `size` shows it. A window stream is as large
+    /// as its (cropped) frames, in logical points: GNOME's size is that of
+    /// the monitor-sized buffer the window is cut from, and a HiDPI frame has
+    /// more pixels than the window has points.
+    fn stream_for(&self, size: FrameSize) -> Stream {
+        let mut s = self.stream.clone();
+        if s.source_type == Some(portal::SOURCE_WINDOW) {
+            s.size = Some(size.pixels.map(|px| (f64::from(px) / self.scale).round() as i32));
+        }
+        s
+    }
+
+    fn bounds_for(&self, size: FrameSize) -> Option<[f64; 4]> {
+        let b = self.stream_for(size).bounds(Some(size.pixels))?;
         // A window stream is its own display: origin at 0,0.
         Some(if self.target.is_some() {
             [0.0, 0.0, b[2], b[3]]
@@ -483,7 +512,7 @@ impl Capture for PortalCapture {
     fn refresh(&mut self) {
         let next = self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT);
         if let Ok(ref frame) = next {
-            self.last_size = [frame.width, frame.height];
+            self.last_size = FrameSize::of(frame);
         }
         self.pending = Some(next);
     }
@@ -493,7 +522,7 @@ impl Capture for PortalCapture {
         let Some(b) = self.bounds_for(size) else {
             return Vec::new();
         };
-        let scale = size[0] as f64 / b[2];
+        let scale = f64::from(size.pixels[0]) / b[2];
         vec![DisplayInfo {
             id: 1,
             width_pt: b[2],
@@ -509,7 +538,10 @@ impl Capture for PortalCapture {
 
     fn windows(&self) -> Vec<WindowInfo> {
         match self.target {
-            Some(t) => portal::private_window(&self.session.stream, t, Some(self.frame_size())),
+            Some(t) => {
+                let size = self.frame_size();
+                portal::private_window(&self.stream_for(size), t, Some(size.pixels))
+            }
             None => Vec::new(),
         }
     }
@@ -524,8 +556,8 @@ impl Capture for PortalCapture {
         if self.target.is_some() && !pixels::is_drawn(&f.data, f.width, f.height, f.stride) {
             return Err(crate::frames::Skip::Undrawn.explain().into());
         }
-        self.last_size = [f.width, f.height];
-        let bounds = self.bounds_for([f.width, f.height]).ok_or("unknown stream size")?;
+        self.last_size = FrameSize::of(&f);
+        let bounds = self.bounds_for(FrameSize::of(&f)).ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
             width: f.width,
@@ -545,7 +577,7 @@ impl Capture for PortalCapture {
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
-            (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
+            (true, Some(t)) if self.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
             (true, _) => return Err("Private mode without a window stream".into()),
         };
         let canvas = canvas.fit_width(pixels::frame_width());
@@ -732,6 +764,9 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixels::PixelFormat;
+    use freefall_client_core::plan::Mapping;
+    use freefall_client_core::privacy::{self, CaptureScope};
 
     fn streams(props: HashMap<&'static str, Value<'static>>) -> Vec<Stream> {
         parse_streams(&Value::Value(Box::new(Value::from(vec![(99u32, props)]))))
@@ -761,5 +796,93 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(streams(props), vec![want]);
+    }
+
+    /// Frames of a fixed size.
+    pub(crate) struct Fixed(pub [u32; 2]);
+
+    impl FrameSource for Fixed {
+        fn latest_size(&self) -> Result<Option<FrameSize>, String> {
+            Ok(None)
+        }
+        fn wait_frame(&self, _: Duration) -> Result<RawFrame, String> {
+            let [width, height] = self.0;
+            Ok(RawFrame {
+                width,
+                height,
+                buffer: self.0,
+                stride: width as usize * 4,
+                format: PixelFormat::BGRX,
+                data: vec![9; width as usize * height as usize * 4],
+            })
+        }
+    }
+
+    #[test]
+    fn hidpi_window_streams_map_points_to_pixels() {
+        let target = TargetBinding { pid: 5, start_time: 6 };
+        let stream = Stream {
+            node: 41,
+            position: None,
+            size: Some([400, 300]),
+            source_type: Some(portal::SOURCE_WINDOW),
+            serial: None,
+        };
+        let mut c = PortalCapture::with_stream(None, stream, Box::new(Fixed([800, 600])), Some(target)).unwrap();
+        let d = &c.displays()[0];
+        assert_eq!([d.width_pt, d.height_pt, d.scale], [400.0, 300.0, 2.0]);
+        let bounds = c.display_bounds(1).unwrap();
+        assert_eq!(bounds, [0.0, 0.0, 400.0, 300.0]);
+        let windows = c.windows();
+        assert_eq!(windows[0].rect, [0.0, 0.0, 400.0, 300.0]);
+        let scope = CaptureScope::Private {
+            display: 1,
+            binding: target,
+            name: "Mail".into(),
+        };
+        let plan = privacy::plan_capture(&scope, bounds, &windows).unwrap();
+        let frame = c.grab(1, &plan).unwrap();
+        assert_eq!([frame.width, frame.height], [800, 600]);
+        // The click at the frame's center lands at the window's center, in
+        // the logical points RemoteInput sends.
+        let m = Mapping {
+            region: plan.region,
+            frame: [frame.width, frame.height],
+        };
+        let (x, y) = m.to_global(400, 300).unwrap();
+        assert_eq!([x.floor(), y.floor()], [200.0, 150.0]);
+        // AT-SPI rects (points) scale onto the frame's pixels.
+        assert_eq!(
+            crate::atspi::to_frame([100, 75, 200, 150], plan.region, [frame.width, frame.height]),
+            [200, 150, 400, 300]
+        );
+    }
+
+    #[test]
+    fn cropped_window_streams_keep_the_buffer_scale() {
+        // GNOME: the window cut from a 2560 x 1600 buffer of a 1280 x 800
+        // (logical) monitor at scale 2.
+        struct Cropped;
+        impl FrameSource for Cropped {
+            fn latest_size(&self) -> Result<Option<FrameSize>, String> {
+                Ok(None)
+            }
+            fn wait_frame(&self, t: Duration) -> Result<RawFrame, String> {
+                let mut f = Fixed([640, 474]).wait_frame(t)?;
+                f.buffer = [2560, 1600];
+                Ok(f)
+            }
+        }
+        let stream = Stream {
+            node: 41,
+            position: None,
+            size: Some([1280, 800]),
+            source_type: Some(portal::SOURCE_WINDOW),
+            serial: None,
+        };
+        let target = TargetBinding { pid: 5, start_time: 6 };
+        let c = PortalCapture::with_stream(None, stream, Box::new(Cropped), Some(target)).unwrap();
+        assert_eq!(c.display_bounds(1), Some([0.0, 0.0, 320.0, 237.0]));
+        assert_eq!(c.displays()[0].scale, 2.0);
     }
 }
