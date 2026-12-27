@@ -198,11 +198,13 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
+    async def freefall_act(lines: list[str], seq: int | None = None) -> list[str]:
         """Run validated command lines in order through safety in the current mode. Coordinates are
         JPEG pixels. At most 12 lines per call (the shared act cap); a longer batch is refused
-        whole and no line runs."""
-        return await bridge.call("act", lines=lines)
+        whole and no line runs. Pass the `seq` of the freefall_observe picture you chose the
+        coordinates on: a point whose pixels changed since then is refused as stale_target."""
+        # Left out when not given, so an older brain gets the call it knows.
+        return await bridge.call("act", lines=lines, **({} if seq is None else {"seq": seq}))
 
     @m.tool()
     async def freefall_point(instruction: str) -> list[str]:

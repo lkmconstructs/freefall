@@ -410,6 +410,9 @@ class Session:
         self.id = "s_" + uuid.uuid4().hex
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        # Frames MCP observe returned, kept past the ring: a caller that
+        # thinks for a few seconds still names the picture it saw (act `seq`).
+        self._observed: deque[Frame] = deque(maxlen=8)
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         self._frame_meta_changed = asyncio.Event()
         # task_ids: the brain's counter, shared by every session (Hub), so an
@@ -2846,6 +2849,14 @@ class Session:
                     await self.connecting
             await self.stop(False, wait=SHUTDOWN_CLOSE_WAIT_S if getattr(self, "shutting_down", False) else None)
 
+    def observed_frame(self, seq):
+        """The frame `seq` an MCP caller chose its points on. Refused when it
+        is not one observe returned lately: nothing says what it showed."""
+        for f in (*reversed(self._observed), *self.ring.latest(self.cfg.ring_size)):
+            if f.seq == seq:
+                return f
+        raise ValueError(f"stale_target: picture {seq} is no longer kept; observe again")
+
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
@@ -2876,6 +2887,8 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
+                if not any(o is f for o in self._observed):
+                    self._observed.append(f)
                 return dict(
                     jpeg=f.b64(),
                     seq=f.seq,
@@ -2920,7 +2933,8 @@ class Session:
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    frame = None if args.get("seq") is None else self.observed_frame(args["seq"])
+                    return await self.brain().raw(args["lines"], frame=frame)
 
                 self.job = asyncio.create_task(act())
                 try:
