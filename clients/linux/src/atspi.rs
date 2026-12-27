@@ -18,24 +18,27 @@ use std::collections::HashMap;
 use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
-/// value is true for protected text, listed by role and frame only.
+/// value is true for protected text, listed by role and frame only. GTK 4
+/// answers with its own names ("checkbox", "tab"), not the ones of at-spi2.
 pub fn role(name: &str) -> (&'static str, bool) {
     match name {
         "password text" => ("field", true),
         "push button" | "toggle button" | "button" => ("button", false),
-        "text" | "entry" | "editbar" => ("field", false),
+        "text" | "entry" | "editbar" | "text box" | "search box" => ("field", false),
         "terminal" => ("terminal", false), // not a text field for the focus floor: Return runs a command
         "link" => ("link", false),
-        "page tab" => ("tab", false),
-        "menu item" | "check menu item" | "radio menu item" => ("menuitem", false),
-        "table cell" => ("cell", false),
-        "list item" | "table row" | "tree item" => ("row", false),
-        "check box" => ("checkbox", false),
-        "radio button" => ("radio", false),
+        "page tab" | "tab" => ("tab", false),
+        "menu item" | "check menu item" | "radio menu item" | "menu item checkbox" | "menu item radio" => {
+            ("menuitem", false)
+        }
+        "table cell" | "cell" | "grid cell" => ("cell", false),
+        "list item" | "table row" | "tree item" | "row" => ("row", false),
+        "check box" | "checkbox" | "switch" => ("checkbox", false),
+        "radio button" | "radio" => ("radio", false),
         "combo box" => ("combobox", false),
         "slider" | "spin button" => ("slider", false),
         "label" | "static" | "paragraph" | "heading" | "caption" => ("text", false),
-        "image" | "icon" => ("image", false),
+        "image" | "icon" | "img" => ("image", false),
         "frame" | "window" | "dialog" => ("window", false),
         _ => ("group", false),
     }
@@ -414,6 +417,53 @@ pub mod tests {
     fn listed(names: &[&str]) -> impl FnMut(i32) -> Option<String> {
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         move |i| names.get(i as usize).cloned()
+    }
+
+    /// The names GTK 4.22 answers GetRoleName with, and the numeric roles
+    /// next to them, read from a window with one of each control.
+    #[test]
+    fn gtk4_controls_reach_the_element_table() {
+        let rows = [
+            ("checkbox", 7, "Check me", "checkbox"),
+            ("radio", 44, "Radio", "radio"),
+            ("switch", 130, "Switch", "checkbox"),
+            ("tab", 37, "Tab One", "tab"),
+            ("search box", 79, "Search", "field"),
+            ("text box", 61, "Notes", "field"),
+        ];
+        let mut bus = FakeBus::fixture();
+        let mut kids = Vec::new();
+        for (i, (name, number, title, _)) in rows.iter().enumerate() {
+            let o = obj(":1.5", &format!("/gtk4/{i}"));
+            let y = 110 + 30 * i as i32;
+            bus.add(o.clone(), name, *number, title, [110, y, 100, 20], vec![], None);
+            kids.push(o);
+        }
+        // GtkPasswordEntry is a "text box" too: only the number says password.
+        let pw = obj(":1.5", "/gtk4/pw");
+        bus.add(
+            pw.clone(),
+            "text box",
+            ROLE_PASSWORD_TEXT,
+            "Pw",
+            [110, 340, 100, 20],
+            vec![],
+            Some("hunter2"),
+        );
+        kids.push(pw.clone());
+        bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1 = kids;
+
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        for (name, _, title, want) in rows {
+            let row = table.iter().find(|r| r.title.as_deref() == Some(title));
+            assert_eq!(row.map(|r| r.role.as_str()), Some(want), "{name}");
+        }
+        assert!(table.iter().any(|r| r.role == SECURE_ROLE));
+        assert!(!format!("{table:?}").contains("hunter2"));
+        assert!(!bus.text_reads.contains(&pw), "password text is never read");
     }
 
     #[test]
