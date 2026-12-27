@@ -422,11 +422,15 @@ class WireSink(Executor):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
+        observed = any(o is frame for o in getattr(s, "observed_frames", ()))
         item = dict(
             cmd_id=s.cmd_id,
             line=cmd.raw,  # a bare domain is its link already (as_sent)
             seq=frame.seq,
-            frame_seq=frame.seq,
+            # A client keeps the mapping of its last 16 frames only.
+            # stale() just found this point and the mapping unchanged,
+            # so an observed frame's line goes out on the newest one.
+            frame_seq=latest.seq if cmd.verb in COORD_VERBS and observed else frame.seq,
             mode=mode,
         )
         if self.drive_task is not None:

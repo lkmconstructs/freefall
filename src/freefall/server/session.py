@@ -2849,6 +2849,11 @@ class Session:
                     await self.connecting
             await self.stop(False, wait=SHUTDOWN_CLOSE_WAIT_S if getattr(self, "shutting_down", False) else None)
 
+    @property
+    def observed_frames(self):
+        """The frames MCP observe returned lately."""
+        return list(self._observed)
+
     def observed_frame(self, seq):
         """The frame `seq` an MCP caller chose its points on. Refused when it
         is not one observe returned lately: nothing says what it showed."""
